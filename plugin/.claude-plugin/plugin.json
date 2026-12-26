@@ -1,0 +1,7 @@
+{
+  "name": "memo",
+  "description": "Starts every session with the notes earlier ones left",
+  "author": { "name": "Jack Boykin", "url": "https://github.com/jackboykin" },
+  "homepage": "https://github.com/jackboykin/memo",
+  "license": "MIT"
+}

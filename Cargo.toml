@@ -1,0 +1,28 @@
+[package]
+name = "memo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Notes between coding agents that forget themselves"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+wildcard_imports = "deny"
+enum_glob_use = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
