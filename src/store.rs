@@ -4,8 +4,6 @@ use std::time::Duration;
 use rusqlite::{Connection, Result, Row, params};
 
 pub(crate) const DAY: i64 = 86_400;
-/// The longest a note may live. The schema refuses one that would outlive it.
-pub(crate) const LONGEST: i64 = 30 * DAY;
 
 /// The schema's, which a peer must share.
 const VERSION: i64 = 1;
@@ -17,7 +15,8 @@ pub(crate) struct Note {
     pub(crate) id: Id,
     pub(crate) text: String,
     pub(crate) born: i64,
-    pub(crate) dies: i64,
+    /// None for a note kept until it is dropped.
+    pub(crate) dies: Option<i64>,
     pub(crate) from: From,
     pub(crate) code: Option<Code>,
 }
@@ -76,7 +75,7 @@ impl Store {
     pub(crate) fn write(
         &self,
         text: &str,
-        life: i64,
+        life: Option<i64>,
         from: &From,
         code: Option<&Code>,
     ) -> Result<Id> {
@@ -87,7 +86,7 @@ impl Store {
             id,
             text: text.to_owned(),
             born: self.now,
-            dies: self.now.saturating_add(life),
+            dies: life.map(|life| self.now.saturating_add(life)),
             from: from.clone(),
             code: code.cloned(),
         };
@@ -119,8 +118,7 @@ impl Store {
     }
 
     /// Takes in another store. What has died by this clock is left out, and so
-    /// is what this clock says is not born yet: a peer's fast clock would
-    /// otherwise stretch a life past [`LONGEST`].
+    /// is what this clock says is not born yet, until it is.
     pub(crate) fn merge(&mut self, theirs: &[u8]) -> Result<()> {
         // Opened apart from ours, which a broken one would otherwise break too.
         let mut peer = Connection::open_in_memory()?;
@@ -130,12 +128,12 @@ impl Store {
         if version != VERSION {
             return Err(rusqlite::Error::IntegralValueOutOfRange(0, version));
         }
-        let gone: Vec<(Id, i64)> = peer
-            .prepare("SELECT id, dies FROM gone WHERE dies > ?1 AND dies <= ?1 + ?2")?
-            .query_map([self.now, LONGEST], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let gone: Vec<(Id, Option<i64>)> = peer
+            .prepare("SELECT id, dies FROM gone WHERE dies IS NULL OR dies > ?1")?
+            .query_map([self.now], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
         let notes: Vec<Note> = peer
-            .prepare("SELECT * FROM note WHERE dies > ?1 AND born <= ?1")?
+            .prepare("SELECT * FROM note WHERE (dies IS NULL OR dies > ?1) AND born <= ?1")?
             .query_map([self.now], read)?
             .collect::<Result<_>>()?;
 

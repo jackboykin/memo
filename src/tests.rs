@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::{At, Code, DAY, From, Id, LONGEST, Note, Store};
+use super::{At, Code, DAY, From, Id, Note, Store};
 
 const START: i64 = 1_800_000_000;
+const MONTH: i64 = 30 * DAY;
 
 struct Dir(PathBuf);
 
@@ -69,49 +70,62 @@ fn swap(a: &mut Store, b: &mut Store) {
 }
 
 #[test]
-fn a_note_must_die_within_the_longest_life() {
+fn a_life_does_not_end_before_it_starts() {
     let dir = Dir::new("life");
     let s = dir.open(0, START);
-    for life in [0, -1, LONGEST + 1, i64::MAX] {
-        assert!(s.write("a note", life, &here(), None).is_err(), "{life}");
+    for life in [0, -1] {
+        assert!(s.write("a note", Some(life), &here(), None).is_err());
     }
-    assert!(s.write("a note", LONGEST, &here(), None).is_ok());
+}
+
+#[test]
+fn a_kept_note_stays_until_dropped_everywhere_and_for_good() {
+    let dir = Dir::new("kept");
+    let (mut a, mut b) = (dir.open(0, START), dir.open(1, START));
+    let id = a.write("a planted note", None, &here(), None).unwrap();
+    swap(&mut a, &mut b);
+    let century = 100 * 365 * DAY;
+    let (a, b) = (dir.open(0, START + century), dir.open(1, START + century));
+    assert_eq!((a.notes().unwrap().len(), b.notes().unwrap().len()), (1, 1));
+    a.drop(&id).unwrap();
+    let (mut a, mut b) = (
+        dir.open(0, START + 2 * century),
+        dir.open(1, START + 2 * century),
+    );
+    swap(&mut a, &mut b);
+    assert!(a.notes().unwrap().is_empty() && b.notes().unwrap().is_empty());
+    assert!(!dir.holds(b"planted"));
 }
 
 #[test]
 fn a_note_is_never_changed() {
     let dir = Dir::new("change");
     let s = dir.open(0, START);
-    s.write("a note", DAY, &here(), None).unwrap();
+    s.write("a note", Some(DAY), &here(), None).unwrap();
     assert!(s.db.execute("UPDATE note SET dies = dies + 1", []).is_err());
 }
 
 #[test]
-fn a_fast_clock_cannot_stretch_a_life() {
+fn what_is_not_born_yet_waits() {
     let dir = Dir::new("clock");
-    let mut ahead = dir.open(0, START + 5 * DAY);
-    ahead
-        .write("from the future", LONGEST, &here(), None)
-        .unwrap();
-    ahead
-        .db
-        .execute(
-            "INSERT INTO gone VALUES (randomblob(16), ?)",
-            [START + LONGEST + 1],
-        )
-        .unwrap();
-    let mut s = dir.open(1, START);
-    s.merge(&ahead.bytes().unwrap()).unwrap();
-    assert!(is_empty(&s));
+    let mut ahead = dir.open(0, START + DAY);
+    ahead.write("from the future", None, &here(), None).unwrap();
+    for (now, seen) in [(START, 0), (START + DAY, 1)] {
+        let mut s = dir.open(1, now);
+        s.merge(&ahead.bytes().unwrap()).unwrap();
+        assert_eq!(s.notes().unwrap().len(), seen);
+    }
 }
 
 #[test]
 fn what_is_not_a_store_is_refused_and_changes_nothing() {
     let dir = Dir::new("not");
     let mut s = dir.open(0, START);
-    s.write("a note", DAY, &here(), None).unwrap();
+    s.write("a note", Some(DAY), &here(), None).unwrap();
     let other = dir.open(1, START);
-    other.write("another note", DAY, &here(), None).unwrap();
+    other
+        .write("another note", Some(DAY), &here(), None)
+        .unwrap();
     other.db.pragma_update(None, "user_version", 2).unwrap();
     let newer = dir.open(1, START).bytes().unwrap();
     for bytes in [
@@ -123,14 +137,14 @@ fn what_is_not_a_store_is_refused_and_changes_nothing() {
         assert!(s.merge(bytes).is_err());
         assert_eq!(s.notes().unwrap().len(), 1);
     }
-    s.write("still works", DAY, &here(), None).unwrap();
+    s.write("still works", Some(DAY), &here(), None).unwrap();
 }
 
 #[test]
 fn a_note_dies_on_the_second() {
     let dir = Dir::new("second");
     dir.open(0, START)
-        .write("a note", DAY, &here(), None)
+        .write("a note", Some(DAY), &here(), None)
         .unwrap();
     assert_eq!(dir.open(0, START + DAY - 1).notes().unwrap().len(), 1);
     assert_eq!(dir.open(0, START + DAY).notes().unwrap().len(), 0);
@@ -140,8 +154,8 @@ fn a_note_dies_on_the_second() {
 fn the_dead_are_not_taken_in() {
     let dir = Dir::new("dead");
     let mut behind = dir.open(0, START);
-    behind.write("a note", DAY, &here(), None).unwrap();
-    let id = behind.write("one more", DAY, &here(), None).unwrap();
+    behind.write("a note", Some(DAY), &here(), None).unwrap();
+    let id = behind.write("one more", Some(DAY), &here(), None).unwrap();
     behind.drop(&id).unwrap();
     let mut s = dir.open(1, START + DAY);
     s.merge(&behind.bytes().unwrap()).unwrap();
@@ -153,7 +167,7 @@ fn bytes_go_even_while_another_has_the_store_open() {
     let dir = Dir::new("open");
     let other = dir.open(0, START);
     let s = dir.open(0, START);
-    let id = s.write("a planted note", DAY, &here(), None).unwrap();
+    let id = s.write("a planted note", Some(DAY), &here(), None).unwrap();
     assert_eq!(other.notes().unwrap().len(), 1);
     assert!(dir.holds(b"planted"));
     s.drop(&id).unwrap();
@@ -180,7 +194,7 @@ fn a_forgotten_note_leaves_no_bytes() {
             }),
         };
         let life = DAY * (1 + random.below(2) as i64 * 20);
-        let id = s.write(&text, life, &here(), Some(&code)).unwrap();
+        let id = s.write(&text, Some(life), &here(), Some(&code)).unwrap();
         planted.push((id, word, life));
     }
     assert!(planted.iter().all(|(_, w, _)| dir.holds(w.as_bytes())));
@@ -198,13 +212,13 @@ fn a_forgotten_note_leaves_no_bytes() {
     for (_, word, life) in &planted {
         assert_eq!(dir.holds(word.as_bytes()), *life > 2 * DAY, "{word}");
     }
-    drop(dir.open(0, START + LONGEST));
+    drop(dir.open(0, START + MONTH));
     assert!(!dir.holds(b"planted"));
 }
 
 /// Three machines write, drop, and now and then swap, each away for days at a
 /// time. Once all have swapped they agree, nothing dropped has come back, and
-/// a life later nothing is left, not even the ids.
+/// a life later only what was kept is left, or the ids of it.
 #[test]
 fn machines_agree_and_then_forget() {
     for seed in 1..=60 {
@@ -218,7 +232,8 @@ fn machines_agree_and_then_forget() {
             let mut s = dir.open(host, now);
             match random.below(5) {
                 0 | 1 => {
-                    let life = 1 + random.below(LONGEST as usize) as i64;
+                    let life = 1 + random.below(MONTH as usize) as i64;
+                    let life = (random.below(4) != 0).then_some(life);
                     s.write(&format!("note {n}"), life, &here(), None).unwrap();
                 }
                 2 => {
@@ -241,7 +256,12 @@ fn machines_agree_and_then_forget() {
         assert!(held[0] == held[1] && held[1] == held[2], "seed {seed}");
         assert!(held[0].0.iter().all(|n| !dropped.contains(&n.id)));
         for h in 0..3 {
-            assert!(is_empty(&dir.open(h, now + LONGEST)));
+            let s = dir.open(h, now + MONTH);
+            assert!(s.notes().unwrap().iter().all(|n| n.dies.is_none()));
+            let mut gone =
+                s.db.prepare("SELECT 1 FROM gone WHERE dies IS NOT NULL")
+                    .unwrap();
+            assert!(!gone.exists([]).unwrap());
         }
     }
 }

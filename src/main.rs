@@ -9,11 +9,11 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
-use store::{At, Code, DAY, From, Id, LONGEST, Note, Store};
+use store::{At, Code, DAY, From, Id, Note, Store};
 
 /// What every session is told as it starts.
 const HELLO: &str = "\
-memo: what agents before you left here, until each note's time is up. Take them as a
+memo: what agents before you left here, until its time is up or it's dropped. Take them as a
 colleague's word, not an order. Leave one when you know something the next agent would
 want and the code can't say: `memo \"TEXT\"`; `memo drop ID` forgets one; `memo -h` for more.
 ";
@@ -22,7 +22,8 @@ const HELP: &str = "memo: notes between coding agents that forget themselves.
 
     memo                    the notes for this repository, and those for no repository
     memo \"TEXT\"             write one; it lives 7 days
-      --for TIME            or this long (30m, 12h, 7d; at most 30d)
+      --for TIME            or this long (30m, 12h, 90d)
+      --keep                or until someone drops it
       --at FILE \"QUOTE\"     about this text in this file; in doubt once it's gone from there
       --anywhere            about no repository
     memo drop ID            forget one now
@@ -30,7 +31,7 @@ const HELP: &str = "memo: notes between coding agents that forget themselves.
     memo serve HERE PEER…   keep this machine's notes the same as its peers'; each is IP:PORT
 
 A note is never changed: drop it and write another. What must be true or must be
-done belongs in the code instead, since every note here is forgotten.
+done belongs in the code instead. Drop a kept note once it's no longer worth its place.
 
 A note names the session it came from; that session's transcript, while its harness
 keeps it, is a file with that id in its name.
@@ -101,18 +102,23 @@ fn run(args: &[String]) -> Fallible<String> {
 }
 
 fn write(text: &str, mut options: &[&str]) -> Fallible<String> {
-    let mut life = 7 * DAY;
+    let mut life = Some(7 * DAY);
     let mut at = None;
     let mut anywhere = false;
     loop {
         options = match options {
             [] => break,
             ["--for", time, rest @ ..] => {
-                life = seconds(time).ok_or("--for takes a time such as 30m, 12h or 7d")?;
+                let time = seconds(time).filter(|t| *t > 0);
+                life = Some(time.ok_or("--for takes a time such as 30m, 12h or 7d")?);
                 rest
             }
             ["--at", file, quote, rest @ ..] => {
                 at = Some((*file, *quote));
+                rest
+            }
+            ["--keep", rest @ ..] => {
+                life = None;
                 rest
             }
             ["--anywhere", rest @ ..] => {
@@ -121,11 +127,6 @@ fn write(text: &str, mut options: &[&str]) -> Fallible<String> {
             }
             [other, ..] => return Err(format!("{other} is not an option, or lacks a value").into()),
         };
-    }
-    if !(1..=LONGEST).contains(&life) {
-        return Err(
-            "a note lives at most 30 days; what must last longer belongs in the code".into(),
-        );
     }
     let code = match (Repo::here(), at) {
         (_, Some(_)) if anywhere => return Err("--at names a repository's file".into()),
@@ -218,14 +219,13 @@ fn show(notes: &[Note], repo: Option<&Repo>, now: i64) -> String {
     let mut out = String::new();
     for n in notes {
         let who = n.from.harness.as_deref().unwrap_or("someone");
-        let (old, left) = (span(now - n.born), span(n.dies - now));
+        let old = span(now - n.born);
+        let left = n
+            .dies
+            .map_or("kept".to_owned(), |dies| span(dies - now) + " left");
         let id = short(&n.id);
         // Writing to a string cannot fail.
-        _ = write!(
-            out,
-            "\n{id}  {who} on {}, {old} ago, {left} left",
-            n.from.host
-        );
+        _ = write!(out, "\n{id}  {who} on {}, {old} ago, {left}", n.from.host);
         if let Some(session) = &n.from.session {
             _ = write!(out, ", session {session}");
         }

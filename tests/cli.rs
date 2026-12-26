@@ -79,10 +79,13 @@ fn a_note_is_shown_where_it_belongs_and_doubted_when_its_code_goes() {
         &repo,
         &["one is slow when cold", "--at", "a.rs", "fn one()"],
     );
-    home.ok(&repo, &["the disk is loud", "--anywhere"]);
+    home.ok(&repo, &["the disk is loud", "--anywhere", "--keep"]);
     let here = home.ok(&repo, &[]);
     assert!(
-        here.contains("one is slow") && here.contains("the disk") && !here.contains("in doubt")
+        here.contains("one is slow")
+            && here.contains("the disk")
+            && !here.contains("in doubt")
+            && here.contains("ago, kept")
     );
     let there = home.ok(&out, &[]);
     assert!(!there.contains("one is slow") && there.contains("the disk"));
@@ -100,7 +103,7 @@ fn what_is_refused_writes_nothing() {
     let home = Home::new("refused");
     for args in [
         &["drpo"][..],
-        &["a note", "--for", "31d"],
+        &["a note", "--keep", "7d"],
         &["a note", "--for", "0d"],
         &["a note", "--for", "soon"],
         &["a note", "--at", "a.rs", "fn three()"],

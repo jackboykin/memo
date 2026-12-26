@@ -3,7 +3,8 @@ CREATE TABLE note (
   id      BLOB    PRIMARY KEY CHECK (length(id) = 16),
   text    TEXT    NOT NULL CHECK (trim(text) LIKE '% %'),
   born    INTEGER NOT NULL,
-  dies    INTEGER NOT NULL CHECK (dies > born AND dies - born <= 2592000),
+  -- null for one kept until it is dropped
+  dies    INTEGER CHECK (dies > born),
   -- the transcript it came from, which its harness may have cleaned up since
   host    TEXT    NOT NULL,
   harness TEXT,
@@ -19,10 +20,11 @@ CREATE TABLE note (
 ) STRICT, WITHOUT ROWID;
 
 -- A dropped note's id, kept until the day the note would have died, so that a
--- machine that still holds the note cannot bring it back.
+-- machine that still holds the note cannot bring it back: for good, if it was
+-- to be kept.
 CREATE TABLE gone (
   id   BLOB    PRIMARY KEY CHECK (length(id) = 16),
-  dies INTEGER NOT NULL
+  dies INTEGER
 ) STRICT, WITHOUT ROWID;
 
 CREATE TRIGGER written_once BEFORE UPDATE ON note
