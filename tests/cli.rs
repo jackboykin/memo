@@ -1,7 +1,9 @@
-use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::thread;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 struct Home(PathBuf);
 
@@ -135,4 +137,90 @@ fn many_write_at_once() {
             .count(),
         48
     );
+}
+
+struct Serving(Child);
+
+impl Serving {
+    fn new(home: &Home, here: &str, peer: &str) -> Self {
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_memo"))
+                .args(["serve", here, peer])
+                .env("XDG_STATE_HOME", &home.0)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+fn free() -> String {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    taken.local_addr().unwrap().to_string()
+}
+
+fn soon(what: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if what() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[test]
+fn peers_share_notes_and_forgetting() {
+    let (a, b) = (Home::new("peer-a"), Home::new("peer-b"));
+    let (at_a, at_b) = (free(), free());
+    let sees = |home: &Home, word| home.ok(&home.0, &["find", word]).contains(word);
+    let early = a.ok(&a.0, &["written before either was up"]);
+    let _a = Serving::new(&a, &at_a, &at_b);
+    let _b = Serving::new(&b, &at_b, &at_a);
+    assert!(soon(|| sees(&b, "before")));
+    b.ok(&b.0, &["written on the other"]);
+    assert!(soon(|| sees(&a, "other")));
+    b.ok(&b.0, &["drop", early.trim()]);
+    assert!(soon(|| !sees(&a, "before")));
+
+    // Once both agree, neither writes: each would set the other off for ever.
+    let changed = || {
+        [&a, &b].map(|h| {
+            fs::metadata(h.0.join("memo/memo.db"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        })
+    };
+    thread::sleep(Duration::from_secs(3));
+    let settled = changed();
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(changed(), settled);
+}
+
+#[test]
+fn a_stranger_gets_nothing() {
+    let home = Home::new("stranger");
+    home.ok(&home.0, &["a secret note"]);
+    let here = free();
+    let _serving = Serving::new(&home, &here, "192.0.2.1:9");
+    assert!(soon(|| TcpStream::connect(&here).is_ok()));
+    let mut stream = TcpStream::connect(&here).unwrap();
+    let own = Home::new("stranger-own");
+    own.ok(&own.0, &["a planted note"]);
+    let store = fs::read(own.0.join("memo/memo.db")).unwrap();
+    stream.write_all(&(store.len() as u32).to_be_bytes()).ok();
+    stream.write_all(&store).ok();
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).ok();
+    assert!(got.is_empty());
+    assert!(!home.ok(&home.0, &["find", "note"]).contains("planted"));
 }

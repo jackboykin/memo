@@ -1,7 +1,9 @@
 mod store;
+mod sync;
 
 use std::error::Error;
 use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +27,7 @@ const HELP: &str = "memo: notes between coding agents that forget themselves.
       --anywhere            about no repository
     memo drop ID            forget one now
     memo find WORDS         the notes of every repository that hold every word
+    memo serve HERE PEER…   keep this machine's notes the same as its peers'; each is IP:PORT
 
 A note is never changed: drop it and write another. What must be true or must be
 done belongs in the code instead, since every note here is forgotten.
@@ -39,7 +42,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match run(&args) {
         Ok(out) => {
-            print!("{out}");
+            // A reader that has seen enough is no failure.
+            _ = io::stdout().write_all(out.as_bytes());
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -67,6 +71,14 @@ fn run(args: &[String]) -> Fallible<String> {
         ["drop", id] => {
             let (store, _) = open()?;
             store.drop(&find_id(&store.notes()?, id)?)?;
+            Ok(String::new())
+        }
+        ["serve", here, ref peers @ ..] if !peers.is_empty() => {
+            let peers = peers
+                .iter()
+                .map(|p| p.parse())
+                .collect::<Result<Vec<_>, _>>()?;
+            sync::serve(here.parse()?, &peers)?;
             Ok(String::new())
         }
         ["find", _, ..] => {
@@ -145,6 +157,12 @@ fn write(text: &str, mut options: &[&str]) -> Fallible<String> {
 }
 
 fn open() -> Fallible<(Store, i64)> {
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    Ok((Store::open(&file()?, now)?, now))
+}
+
+/// Where the store is, in a directory made for it.
+fn file() -> Fallible<PathBuf> {
     let state = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     let state = state.filter(|p| p.is_absolute());
     let state = match (state, env::home_dir()) {
@@ -154,8 +172,7 @@ fn open() -> Fallible<(Store, i64)> {
     };
     let dir = state.join("memo");
     fs::create_dir_all(&dir)?;
-    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
-    Ok((Store::open(&dir.join("memo.db"), now)?, now))
+    Ok(dir.join("memo.db"))
 }
 
 struct Repo {

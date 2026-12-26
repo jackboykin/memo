@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::{At, Code, DAY, From, Gone, Held, LONGEST, Store};
+use super::{At, Code, DAY, From, Id, LONGEST, Note, Store};
 
 const START: i64 = 1_800_000_000;
 
@@ -52,8 +52,18 @@ fn here() -> From {
     }
 }
 
+fn held(s: &Store) -> (Vec<Note>, Vec<Id>) {
+    let mut gone = s.db.prepare("SELECT id FROM gone ORDER BY id").unwrap();
+    let gone = gone.query_map([], |r| r.get(0)).unwrap();
+    (s.notes().unwrap(), gone.map(Result::unwrap).collect())
+}
+
+fn is_empty(s: &Store) -> bool {
+    held(s) == (vec![], vec![])
+}
+
 fn swap(a: &mut Store, b: &mut Store) {
-    let (from_a, from_b) = (a.held().unwrap(), b.held().unwrap());
+    let (from_a, from_b) = (a.bytes().unwrap(), b.bytes().unwrap());
     a.merge(&from_b).unwrap();
     b.merge(&from_a).unwrap();
 }
@@ -79,22 +89,41 @@ fn a_note_is_never_changed() {
 #[test]
 fn a_fast_clock_cannot_stretch_a_life() {
     let dir = Dir::new("clock");
-    let ahead = dir.open(0, START + 5 * DAY);
-    let id = ahead
+    let mut ahead = dir.open(0, START + 5 * DAY);
+    ahead
         .write("from the future", LONGEST, &here(), None)
         .unwrap();
+    ahead
+        .db
+        .execute(
+            "INSERT INTO gone VALUES (randomblob(16), ?)",
+            [START + LONGEST + 1],
+        )
+        .unwrap();
     let mut s = dir.open(1, START);
-    s.merge(&ahead.held().unwrap()).unwrap();
-    s.merge(&Held {
-        notes: vec![],
-        gone: vec![Gone {
-            id,
-            dies: START + LONGEST + 1,
-        }],
-    })
-    .unwrap();
-    let held = s.held().unwrap();
-    assert!(held.notes.is_empty() && held.gone.is_empty());
+    s.merge(&ahead.bytes().unwrap()).unwrap();
+    assert!(is_empty(&s));
+}
+
+#[test]
+fn what_is_not_a_store_is_refused_and_changes_nothing() {
+    let dir = Dir::new("not");
+    let mut s = dir.open(0, START);
+    s.write("a note", DAY, &here(), None).unwrap();
+    let other = dir.open(1, START);
+    other.write("another note", DAY, &here(), None).unwrap();
+    other.db.pragma_update(None, "user_version", 2).unwrap();
+    let newer = dir.open(1, START).bytes().unwrap();
+    for bytes in [
+        &b""[..],
+        b"not a database",
+        &newer,
+        &newer[..newer.len() / 2],
+    ] {
+        assert!(s.merge(bytes).is_err());
+        assert_eq!(s.notes().unwrap().len(), 1);
+    }
+    s.write("still works", DAY, &here(), None).unwrap();
 }
 
 #[test]
@@ -110,14 +139,13 @@ fn a_note_dies_on_the_second() {
 #[test]
 fn the_dead_are_not_taken_in() {
     let dir = Dir::new("dead");
-    let behind = dir.open(0, START);
+    let mut behind = dir.open(0, START);
     behind.write("a note", DAY, &here(), None).unwrap();
     let id = behind.write("one more", DAY, &here(), None).unwrap();
     behind.drop(&id).unwrap();
     let mut s = dir.open(1, START + DAY);
-    s.merge(&behind.held().unwrap()).unwrap();
-    let held = s.held().unwrap();
-    assert!(held.notes.is_empty() && held.gone.is_empty());
+    s.merge(&behind.bytes().unwrap()).unwrap();
+    assert!(is_empty(&s));
 }
 
 #[test]
@@ -209,12 +237,11 @@ fn machines_agree_and_then_forget() {
             let [x, y] = all.get_disjoint_mut([a, b]).unwrap();
             swap(x, y);
         }
-        let held = all.each_ref().map(|s| s.held().unwrap());
+        let held = all.each_ref().map(held);
         assert!(held[0] == held[1] && held[1] == held[2], "seed {seed}");
-        assert!(held[0].notes.iter().all(|n| !dropped.contains(&n.id)));
+        assert!(held[0].0.iter().all(|n| !dropped.contains(&n.id)));
         for h in 0..3 {
-            let held = dir.open(h, now + LONGEST).held().unwrap();
-            assert!(held.notes.is_empty() && held.gone.is_empty());
+            assert!(is_empty(&dir.open(h, now + LONGEST)));
         }
     }
 }

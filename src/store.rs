@@ -7,6 +7,9 @@ pub(crate) const DAY: i64 = 86_400;
 /// The longest a note may live. The schema refuses one that would outlive it.
 pub(crate) const LONGEST: i64 = 30 * DAY;
 
+/// The schema's, which a peer must share.
+const VERSION: i64 = 1;
+
 pub(crate) type Id = [u8; 16];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,22 +45,6 @@ pub(crate) struct At {
     pub(crate) quote: String,
 }
 
-/// A dropped note: its id, and when even that may be forgotten.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the sync to come"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Gone {
-    pub(crate) id: Id,
-    pub(crate) dies: i64,
-}
-
-/// Everything a store holds, which is what two of them swap.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the sync to come"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Held {
-    pub(crate) notes: Vec<Note>,
-    pub(crate) gone: Vec<Gone>,
-}
-
 /// The notes alive at one moment. Opening it deletes what has died by then, so
 /// nothing past its date can be read from it.
 pub(crate) struct Store {
@@ -72,12 +59,13 @@ impl Store {
         // Deleted text is overwritten where it lay, and no log is kept beside
         // the file for it to linger in.
         db.execute_batch(
-            "PRAGMA secure_delete = ON; PRAGMA journal_mode = DELETE; PRAGMA temp_store = MEMORY;",
+            "PRAGMA secure_delete = ON; PRAGMA journal_mode = DELETE; PRAGMA temp_store = MEMORY;
+             PRAGMA trusted_schema = OFF;",
         )?;
         let t = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if t.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
             t.execute_batch(include_str!("schema.sql"))?;
-            t.pragma_update(None, "user_version", 1)?;
+            t.pragma_update(None, "user_version", VERSION)?;
         }
         t.execute("DELETE FROM note WHERE dies <= ?", [now])?;
         t.execute("DELETE FROM gone WHERE dies <= ?", [now])?;
@@ -125,43 +113,38 @@ impl Store {
             .collect()
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the sync to come"))]
-    pub(crate) fn held(&self) -> Result<Held> {
-        let gone = self
-            .db
-            .prepare("SELECT id, dies FROM gone ORDER BY id")?
-            .query_map([], |r| {
-                Ok(Gone {
-                    id: r.get(0)?,
-                    dies: r.get(1)?,
-                })
-            })?
-            .collect::<Result<_>>()?;
-        Ok(Held {
-            notes: self.notes()?,
-            gone,
-        })
+    /// The whole store, as another machine takes it in.
+    pub(crate) fn bytes(&mut self) -> Result<Vec<u8>> {
+        Ok(self.db.serialize("main")?.to_vec())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the sync to come"))]
-    /// Takes in what another store holds. What has died by this clock is left
-    /// out, and so is what this clock says is not born yet: a peer's fast clock
-    /// would otherwise stretch a life past [`LONGEST`].
-    pub(crate) fn merge(&mut self, theirs: &Held) -> Result<()> {
-        let now = self.now;
-        let t = self.db.transaction()?;
-        for g in &theirs.gone {
-            if g.dies > now && g.dies <= now + LONGEST {
-                t.execute(
-                    "INSERT OR IGNORE INTO gone VALUES (?, ?)",
-                    params![g.id, g.dies],
-                )?;
-            }
+    /// Takes in another store. What has died by this clock is left out, and so
+    /// is what this clock says is not born yet: a peer's fast clock would
+    /// otherwise stretch a life past [`LONGEST`].
+    pub(crate) fn merge(&mut self, theirs: &[u8]) -> Result<()> {
+        // Opened apart from ours, which a broken one would otherwise break too.
+        let mut peer = Connection::open_in_memory()?;
+        peer.execute_batch("PRAGMA trusted_schema = OFF;")?;
+        peer.deserialize_read_exact("main", theirs, theirs.len(), true)?;
+        let version = peer.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != VERSION {
+            return Err(rusqlite::Error::IntegralValueOutOfRange(0, version));
         }
-        for n in &theirs.notes {
-            if n.dies > now && n.born <= now {
-                insert(&t, "INSERT OR IGNORE", n)?;
-            }
+        let gone: Vec<(Id, i64)> = peer
+            .prepare("SELECT id, dies FROM gone WHERE dies > ?1 AND dies <= ?1 + ?2")?
+            .query_map([self.now, LONGEST], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_>>()?;
+        let notes: Vec<Note> = peer
+            .prepare("SELECT * FROM note WHERE dies > ?1 AND born <= ?1")?
+            .query_map([self.now], read)?
+            .collect::<Result<_>>()?;
+
+        let t = self.db.transaction()?;
+        for g in gone {
+            t.execute("INSERT OR IGNORE INTO gone VALUES (?, ?)", g)?;
+        }
+        for n in &notes {
+            insert(&t, "INSERT OR IGNORE", n)?;
         }
         t.commit()
     }
@@ -169,22 +152,22 @@ impl Store {
 
 fn insert(db: &Connection, verb: &str, n: &Note) -> Result<usize> {
     let at = n.code.as_ref().and_then(|c| c.at.as_ref());
-    db.prepare_cached(&format!(
-        "{verb} INTO note VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ))?
-    .execute(params![
-        n.id,
-        n.text,
-        n.born,
-        n.dies,
-        n.from.host,
-        n.from.harness,
-        n.from.session,
-        n.code.as_ref().map(|c| &c.repo),
-        n.code.as_ref().map(|c| &c.rev),
-        at.map(|a| &a.path),
-        at.map(|a| &a.quote),
-    ])
+    db.execute(
+        &format!("{verb} INTO note VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+        params![
+            n.id,
+            n.text,
+            n.born,
+            n.dies,
+            n.from.host,
+            n.from.harness,
+            n.from.session,
+            n.code.as_ref().map(|c| &c.repo),
+            n.code.as_ref().map(|c| &c.rev),
+            at.map(|a| &a.path),
+            at.map(|a| &a.quote),
+        ],
+    )
 }
 
 fn read(r: &Row<'_>) -> Result<Note> {

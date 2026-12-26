@@ -6,7 +6,7 @@ license = "MIT"
 description = "Notes between coding agents that forget themselves"
 
 [dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "serialize"] }
 
 [lints.rust]
 unsafe_code = "forbid"
