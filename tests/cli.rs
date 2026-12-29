@@ -71,50 +71,155 @@ impl Drop for Home {
     }
 }
 
+/// What `memo` says after the usage, which holds example notes of its own.
+fn loud(home: &Home, dir: &Path) -> String {
+    let out = home.ok(dir, &[]);
+    let (_, after) = out.split_once("changing a note\n").unwrap_or_default();
+    after.to_owned()
+}
+
 #[test]
-fn a_note_is_shown_where_it_belongs_and_doubted_when_its_code_goes() {
-    let home = Home::new("belongs");
+fn only_loud_lines_are_shown_unasked() {
+    let home = Home::new("loud");
     let (repo, out) = (home.repo(), home.0.clone());
+    home.ok(&repo, &["the cache is cold\nbecause of planted reasons"]);
     home.ok(
         &repo,
-        &["one is slow when cold", "--at", "a.rs", "fn one()"],
+        &["the card is mine\nuntil planted o'clock", "--loud"],
     );
-    home.ok(&repo, &["the disk is loud", "--anywhere", "--keep"]);
-    let here = home.ok(&repo, &[]);
-    assert!(
-        here.contains("one is slow")
-            && here.contains("the disk")
-            && !here.contains("in doubt")
-            && here.contains("ago, kept")
+    home.ok(
+        &repo,
+        &["the disk is loud", "--anywhere", "--keep", "--loud"],
     );
-    let there = home.ok(&out, &[]);
-    assert!(!there.contains("one is slow") && there.contains("the disk"));
-    assert!(
-        home.ok(&out, &["find", "SLOW", "a.rs"])
-            .contains("another repository")
-    );
+    let here = loud(&home, &repo);
+    assert!(here.contains("the card is mine (0m ago, 1d left, more inside)"));
+    assert!(here.contains("the disk is loud (0m ago, kept)"));
+    assert!(here.contains("1 more filed here"));
+    assert!(!here.contains("cache") && !here.contains("planted"));
+    let there = loud(&home, &out);
+    assert!(there.contains("the disk") && !there.contains("card") && !there.contains("filed"));
+}
 
+#[test]
+fn what_is_filed_is_found_by_word_and_place() {
+    let home = Home::new("find");
+    let (repo, out) = (home.repo(), home.0.clone());
+    let sub = repo.join("src");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("b.rs"), "").unwrap();
+    home.ok(&repo, &["one is slow\nwhen Cold", "--at", "a.rs"]);
+    home.ok(&sub, &["two is fast", "--at", "b.rs"]);
+    home.ok(&repo, &["both are odd"]);
+    let find = |dir: &Path, args: &[&str]| home.ok(dir, &[&["find"], args].concat());
+    assert_eq!(find(&repo, &[]).lines().count(), 3);
+    assert!(find(&repo, &["COLD", "slow"]).contains("a.rs: one is slow ("));
+    assert_eq!(find(&repo, &["cold", "fast"]), "");
+    for (dir, at) in [
+        (&repo, "src"),
+        (&repo, "src/b.rs"),
+        (&sub, "."),
+        (&sub, "b.rs"),
+    ] {
+        let found = find(dir, &["--at", at]);
+        assert!(
+            found.contains("src/b.rs: two") && found.lines().count() == 1,
+            "{at}"
+        );
+    }
+    assert_eq!(find(&out, &["slow"]), "");
+    assert!(find(&out, &["slow", "--anywhere"]).contains("repo/a.rs: one is slow"));
+}
+
+#[test]
+fn an_opened_note_says_what_changed_since() {
+    let home = Home::new("open");
+    let repo = home.repo();
+    let id = home.ok(&repo, &["one is slow\nwhen cold", "--at", "a.rs"]);
+    let open = || home.ok(&repo, &[id.trim()]);
+    assert!(open().contains("when cold") && open().contains("session s"));
+    assert!(open().contains("nothing changed here"));
+    fs::write(repo.join("other.rs"), "").unwrap();
+    assert!(open().contains("nothing changed here"));
     fs::write(repo.join("a.rs"), "fn two() {}\n").unwrap();
-    assert!(home.ok(&repo, &[]).contains("in doubt"));
+    assert!(open().contains("1 deletion"));
+}
+
+#[test]
+fn a_note_is_changed_in_place() {
+    let home = Home::new("change");
+    let repo = home.repo();
+    let old = home.ok(&repo, &["one is slow", "--at", "a.rs", "--keep"]);
+    let new = home.ok(&repo, &[old.trim(), "one is quick"]);
+    let all = home.ok(&repo, &["find"]);
+    assert!(all.contains("a.rs: one is quick (0m ago, kept)") && all.lines().count() == 1);
+    assert!(!home.run(&repo, &[old.trim()]).status.success());
+    let new = home.ok(&repo, &[new.trim(), "--loud", "--for", "2h"]);
+    assert!(loud(&home, &repo).contains("a.rs: one is quick (0m ago, 2h left)"));
+    home.ok(&repo, &[new.trim(), "--quiet", "--anywhere"]);
+    assert!(!loud(&home, &repo).contains("quick"));
+    assert!(home.ok(&home.0, &["find"]).contains("one is quick"));
+}
+
+#[test]
+fn a_worktree_shares_the_notes_and_the_name() {
+    let home = Home::new("worktree");
+    home.ok(&home.repo(), &["one is slow"]);
+    let status = Command::new("git")
+        .args(["worktree", "add", "-q", "../side"])
+        .current_dir(home.repo())
+        .status();
+    assert!(status.unwrap().success());
+    let side = home.0.join("side");
+    home.ok(&side, &["two is slow"]);
+    assert_eq!(home.ok(&side, &["find"]).lines().count(), 2);
+    let all = home.ok(&home.0, &["find", "--anywhere"]);
+    assert_eq!(all.matches("repo: ").count(), 2);
+}
+
+#[test]
+fn a_note_is_read_from_stdin() {
+    let home = Home::new("stdin");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_memo"))
+        .args(["-", "--anywhere"])
+        .env("XDG_STATE_HOME", &home.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"run `it` twice\nor $not\n").unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(
+        home.ok(&home.0, &["find", "$not"])
+            .contains("run `it` twice")
+    );
 }
 
 #[test]
 fn what_is_refused_writes_nothing() {
     let home = Home::new("refused");
+    let long = "a ".repeat(60);
     for args in [
         &["drpo"][..],
+        &["a", "note", "unquoted"],
+        &[&long],
         &["a note", "--keep", "7d"],
+        &["a note", "--luod"],
         &["a note", "--for", "0d"],
         &["a note", "--for", "soon"],
-        &["a note", "--at", "a.rs", "fn three()"],
-        &["a note", "--at", "a.rs"],
-        &["a note", "--at", "/etc/hosts", "localhost"],
+        &["a note", "--at", "gone.rs"],
+        &["a note", "--at"],
+        &["a note", "--at", "/etc/hosts"],
+        &["a note", "--at", "../../x"],
+        &["--loud"],
+        &["find", "a", "--loud"],
         &["drop", ""],
         &["drop", "ff"],
     ] {
         assert!(!home.run(&home.repo(), args).status.success(), "{args:?}");
     }
-    assert_eq!(home.ok(&home.repo(), &["find", "a"]), "");
+    assert_eq!(home.ok(&home.repo(), &["find", "--anywhere"]), "");
 }
 
 #[test]

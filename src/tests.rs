@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::{At, Code, DAY, From, Id, Note, Store};
+use rusqlite::Connection;
+
+use super::{Code, DAY, From, Id, LOUD, Note, Store};
 
 const START: i64 = 1_800_000_000;
 const MONTH: i64 = 30 * DAY;
@@ -53,6 +55,24 @@ fn here() -> From {
     }
 }
 
+fn note(s: &Store, text: &str, life: Option<i64>) -> Note {
+    Note {
+        id: s.id().unwrap(),
+        text: text.into(),
+        loud: false,
+        born: s.now,
+        dies: life.map(|life| s.now + life),
+        from: here(),
+        code: None,
+    }
+}
+
+fn write(s: &mut Store, text: &str, life: Option<i64>) -> Id {
+    let note = note(s, text, life);
+    assert!(s.write(&note, None).unwrap());
+    note.id
+}
+
 fn held(s: &Store) -> (Vec<Note>, Vec<Id>) {
     let mut gone = s.db.prepare("SELECT id FROM gone ORDER BY id").unwrap();
     let gone = gone.query_map([], |r| r.get(0)).unwrap();
@@ -72,9 +92,10 @@ fn swap(a: &mut Store, b: &mut Store) {
 #[test]
 fn a_life_does_not_end_before_it_starts() {
     let dir = Dir::new("life");
-    let s = dir.open(0, START);
+    let mut s = dir.open(0, START);
     for life in [0, -1] {
-        assert!(s.write("a note", Some(life), &here(), None).is_err());
+        let note = note(&s, "a note", Some(life));
+        assert!(s.write(&note, None).is_err());
     }
 }
 
@@ -82,7 +103,7 @@ fn a_life_does_not_end_before_it_starts() {
 fn a_kept_note_stays_until_dropped_everywhere_and_for_good() {
     let dir = Dir::new("kept");
     let (mut a, mut b) = (dir.open(0, START), dir.open(1, START));
-    let id = a.write("a planted note", None, &here(), None).unwrap();
+    let id = write(&mut a, "a planted note", None);
     swap(&mut a, &mut b);
     let century = 100 * 365 * DAY;
     let (a, b) = (dir.open(0, START + century), dir.open(1, START + century));
@@ -100,8 +121,8 @@ fn a_kept_note_stays_until_dropped_everywhere_and_for_good() {
 #[test]
 fn a_note_is_never_changed() {
     let dir = Dir::new("change");
-    let s = dir.open(0, START);
-    s.write("a note", Some(DAY), &here(), None).unwrap();
+    let mut s = dir.open(0, START);
+    write(&mut s, "a note", Some(DAY));
     assert!(s.db.execute("UPDATE note SET dies = dies + 1", []).is_err());
 }
 
@@ -109,7 +130,7 @@ fn a_note_is_never_changed() {
 fn what_is_not_born_yet_waits() {
     let dir = Dir::new("clock");
     let mut ahead = dir.open(0, START + DAY);
-    ahead.write("from the future", None, &here(), None).unwrap();
+    write(&mut ahead, "from the future", None);
     for (now, seen) in [(START, 0), (START + DAY, 1)] {
         let mut s = dir.open(1, now);
         s.merge(&ahead.bytes().unwrap()).unwrap();
@@ -121,13 +142,12 @@ fn what_is_not_born_yet_waits() {
 fn what_is_not_a_store_is_refused_and_changes_nothing() {
     let dir = Dir::new("not");
     let mut s = dir.open(0, START);
-    s.write("a note", Some(DAY), &here(), None).unwrap();
-    let other = dir.open(1, START);
-    other
-        .write("another note", Some(DAY), &here(), None)
-        .unwrap();
-    other.db.pragma_update(None, "user_version", 2).unwrap();
-    let newer = dir.open(1, START).bytes().unwrap();
+    write(&mut s, "a note", Some(DAY));
+    let mut other = dir.open(1, START);
+    write(&mut other, "another note", Some(DAY));
+    other.db.pragma_update(None, "user_version", 9).unwrap();
+    let newer = other.bytes().unwrap();
+    assert!(Store::open(&dir.0.join("1.db"), START).is_err());
     for bytes in [
         &b""[..],
         b"not a database",
@@ -137,15 +157,13 @@ fn what_is_not_a_store_is_refused_and_changes_nothing() {
         assert!(s.merge(bytes).is_err());
         assert_eq!(s.notes().unwrap().len(), 1);
     }
-    s.write("still works", Some(DAY), &here(), None).unwrap();
+    write(&mut s, "still works", Some(DAY));
 }
 
 #[test]
 fn a_note_dies_on_the_second() {
     let dir = Dir::new("second");
-    dir.open(0, START)
-        .write("a note", Some(DAY), &here(), None)
-        .unwrap();
+    write(&mut dir.open(0, START), "a note", Some(DAY));
     assert_eq!(dir.open(0, START + DAY - 1).notes().unwrap().len(), 1);
     assert_eq!(dir.open(0, START + DAY).notes().unwrap().len(), 0);
 }
@@ -154,8 +172,8 @@ fn a_note_dies_on_the_second() {
 fn the_dead_are_not_taken_in() {
     let dir = Dir::new("dead");
     let mut behind = dir.open(0, START);
-    behind.write("a note", Some(DAY), &here(), None).unwrap();
-    let id = behind.write("one more", Some(DAY), &here(), None).unwrap();
+    write(&mut behind, "a note", Some(DAY));
+    let id = write(&mut behind, "one more", Some(DAY));
     behind.drop(&id).unwrap();
     let mut s = dir.open(1, START + DAY);
     s.merge(&behind.bytes().unwrap()).unwrap();
@@ -166,8 +184,8 @@ fn the_dead_are_not_taken_in() {
 fn bytes_go_even_while_another_has_the_store_open() {
     let dir = Dir::new("open");
     let other = dir.open(0, START);
-    let s = dir.open(0, START);
-    let id = s.write("a planted note", Some(DAY), &here(), None).unwrap();
+    let mut s = dir.open(0, START);
+    let id = write(&mut s, "a planted note", Some(DAY));
     assert_eq!(other.notes().unwrap().len(), 1);
     assert!(dir.holds(b"planted"));
     s.drop(&id).unwrap();
@@ -182,20 +200,20 @@ fn a_forgotten_note_leaves_no_bytes() {
     let mut random = Random(7);
     let mut planted = Vec::new();
     for n in 0..600 {
-        let s = dir.open(0, START);
+        let mut s = dir.open(0, START);
         let word = format!("planted{n:04}word");
         let text = format!("{word} ").repeat(2 + random.below(if n % 9 == 0 { 900 } else { 12 }));
         let code = Code {
             repo: "r".into(),
+            name: word.clone(),
             rev: "v".into(),
-            at: Some(At {
-                path: format!("path/{word}"),
-                quote: word.clone(),
-            }),
+            path: Some(format!("path/{word}")),
         };
         let life = DAY * (1 + random.below(2) as i64 * 20);
-        let id = s.write(&text, Some(life), &here(), Some(&code)).unwrap();
-        planted.push((id, word, life));
+        let mut note = note(&s, &text, Some(life));
+        note.code = Some(code);
+        s.write(&note, None).unwrap();
+        planted.push((note.id, word, life));
     }
     assert!(planted.iter().all(|(_, w, _)| dir.holds(w.as_bytes())));
 
@@ -234,7 +252,7 @@ fn machines_agree_and_then_forget() {
                 0 | 1 => {
                     let life = 1 + random.below(MONTH as usize) as i64;
                     let life = (random.below(4) != 0).then_some(life);
-                    s.write(&format!("note {n}"), life, &here(), None).unwrap();
+                    write(&mut s, &format!("note {n}"), life);
                 }
                 2 => {
                     let notes = s.notes().unwrap();
@@ -264,4 +282,89 @@ fn machines_agree_and_then_forget() {
             assert!(!gone.exists([]).unwrap());
         }
     }
+}
+
+#[test]
+fn a_place_holds_only_so_many_lasting_loud_notes() {
+    let dir = Dir::new("loud");
+    let mut s = dir.open(0, START);
+    let loud = |s: &Store, life, repo: Option<&str>| Note {
+        loud: true,
+        code: repo.map(|repo| Code {
+            repo: repo.into(),
+            name: repo.into(),
+            rev: "v".into(),
+            path: None,
+        }),
+        ..note(s, "a note", life)
+    };
+    let first = loud(&s, None, Some("r"));
+    assert!(s.write(&first, None).unwrap());
+    for _ in 1..LOUD {
+        let n = loud(&s, Some(2 * DAY), Some("r"));
+        assert!(s.write(&n, None).unwrap());
+    }
+    let more = loud(&s, None, Some("r"));
+    assert!(!s.write(&more, None).unwrap());
+    for n in [
+        loud(&s, Some(DAY), Some("r")),
+        loud(&s, None, None),
+        loud(&s, None, Some("other")),
+        note(&s, "quiet one", None),
+    ] {
+        assert!(s.write(&n, None).unwrap());
+    }
+    assert!(s.write(&more, Some(&first.id)).unwrap());
+    assert!(!s.notes().unwrap().contains(&first));
+}
+
+#[test]
+fn a_refused_change_leaves_the_old_note() {
+    let dir = Dir::new("refused");
+    let mut s = dir.open(0, START);
+    for _ in 0..LOUD {
+        let n = Note {
+            loud: true,
+            ..note(&s, "a note", None)
+        };
+        s.write(&n, None).unwrap();
+    }
+    let quiet = write(&mut s, "quiet one", None);
+    let n = Note {
+        loud: true,
+        ..note(&s, "quiet one", None)
+    };
+    assert!(!s.write(&n, Some(&quiet)).unwrap());
+    assert!(s.notes().unwrap().iter().any(|n| n.id == quiet));
+}
+
+/// Two machines that each bring the same old store up to date still agree.
+#[test]
+fn an_old_store_is_brought_along() {
+    let dir = Dir::new("old");
+    for host in 0..2 {
+        let db = Connection::open(dir.0.join(format!("{host}.db"))).unwrap();
+        db.execute_batch(
+            "CREATE TABLE note (id BLOB PRIMARY KEY, text TEXT, born INTEGER, dies INTEGER,
+               host TEXT, harness TEXT, session TEXT, repo TEXT, rev TEXT, path TEXT, quote TEXT)
+               STRICT, WITHOUT ROWID;
+             CREATE TABLE gone (id BLOB PRIMARY KEY, dies INTEGER) STRICT, WITHOUT ROWID;
+             CREATE TRIGGER forget AFTER INSERT ON gone
+             BEGIN DELETE FROM note WHERE id = NEW.id; END;
+             INSERT INTO note VALUES
+               (zeroblob(16), 'an old note', 1, NULL, 'a', 'claude', 's',
+                '0123456789abcdef', 'v', 'a.rs', 'fn one');
+             INSERT INTO gone VALUES (randomblob(16), NULL);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let (mut a, mut b) = (dir.open(0, START), dir.open(1, START));
+    swap(&mut a, &mut b);
+    assert_eq!(held(&a), held(&b));
+    let (notes, gone) = held(&dir.open(0, START));
+    assert_eq!(gone.len(), 2);
+    let code = notes[0].code.as_ref().unwrap();
+    assert!(!notes[0].loud && notes[0].text == "an old note" && code.name == "01234567");
+    assert_eq!(code.path.as_deref(), Some("a.rs"));
 }

@@ -1,7 +1,10 @@
--- A note is written once. Correcting one is dropping it and writing another.
+-- A note is written once. Changing one is dropping it and writing another.
 CREATE TABLE note (
   id      BLOB    PRIMARY KEY CHECK (length(id) = 16),
+  -- its first line stands alone; the rest is read only when it is opened
   text    TEXT    NOT NULL CHECK (trim(text) LIKE '% %'),
+  -- whether that line is shown to every session that starts in its place
+  loud    INTEGER NOT NULL CHECK (loud IN (0, 1)),
   born    INTEGER NOT NULL,
   -- null for one kept until it is dropped
   dies    INTEGER CHECK (dies > born),
@@ -9,13 +12,13 @@ CREATE TABLE note (
   host    TEXT    NOT NULL,
   harness TEXT,
   session TEXT,
-  -- the code it is about: a repository goes by its first commit
+  -- its place, null for everywhere: a repository goes by its first commit
   repo    TEXT,
+  name    TEXT,
   rev     TEXT,
   path    TEXT,
-  quote   TEXT,
-  CHECK ((path IS NULL) = (quote IS NULL)),
   CHECK ((repo IS NULL) = (rev IS NULL)),
+  CHECK ((repo IS NULL) = (name IS NULL)),
   CHECK (path IS NULL OR repo IS NOT NULL)
 ) STRICT, WITHOUT ROWID;
 
